@@ -105,26 +105,16 @@ def aggregate_bclconvert_reports(reports):
             indices = ds_by_identity.get(key)
             if not indices:
                 raise ValueError(f"Quality_Metrics row has no matching sample: {key}")
-            if len(indices) == 1:
-                index = next(iter(indices))
-                if "index" in row and "index2" in row:
-                    quality_index = "-".join(
-                        part for part in (row["index"], row["index2"]) if part
-                    )
-                    if quality_index != index:
-                        raise ValueError(
-                            f"Quality_Metrics index {quality_index!r} does not match DS for {key}"
-                        )
-            else:
-                if "index" not in row or "index2" not in row:
-                    raise ValueError(
-                        f"Cannot match Quality_Metrics to an index for {key}"
-                    )
+            if "index" in row and "index2" in row:
                 index = "-".join(part for part in (row["index"], row["index2"]) if part)
                 if index not in indices:
                     raise ValueError(
                         f"Quality_Metrics index {index!r} does not match DS for {key}"
                     )
+            elif len(indices) == 1:
+                index = next(iter(indices))
+            else:
+                raise ValueError(f"Cannot match Quality_Metrics to an index for {key}")
             totals = quality.setdefault((key, index), [0.0, 0.0, 0.0])
             totals[0] += number(row, "Yield")
             totals[1] += number(row, "YieldQ30")
@@ -245,7 +235,7 @@ def aggregate_bclconvert_reports(reports):
     return aggregated, lane_totals, csv_rows
 
 
-def get_status_db(database, ddoc, view):
+def get_status_db():
     import yaml
     from ibmcloudant import CouchDbSessionAuthenticator, cloudant_v1
 
@@ -259,7 +249,7 @@ def get_status_db(database, ddoc, view):
         )
     )
     client.set_service_url(f"https://{config['statusdb'].get('url')}")
-    return client, database, ddoc, view
+    return client
 
 
 def fetch_bclconvert_reports(client, database, ddoc, view, run_id):
@@ -309,7 +299,7 @@ def get_process_stats(demux_process, lims=None):
     if len(seq_processes) != 1:
         raise ValueError(f"Expected one sequencing step, found {len(seq_processes)}")
     seq_process = seq_processes[0]
-    proc_stats = dict(list(seq_process.udf.items()))
+    proc_stats = dict(seq_process.udf.items())
 
     process_name = seq_process.type.name
     if "NovaSeqXPlus Run" in process_name:
@@ -326,9 +316,7 @@ def get_process_stats(demux_process, lims=None):
     else:
         raise ValueError(f"Unhandled sequencing step: {process_name}")
 
-    proc_stats["Read 1 Cycles"] = seq_process.udf["Read 1 Cycles"]
     read_2 = seq_process.udf.get("Read 2 Cycles")
-    proc_stats["Read 2 Cycles"] = read_2
     proc_stats["Paired"] = bool(read_2)
     proc_stats["Read Length"] = max(
         seq_process.udf["Read 1 Cycles"],
@@ -621,14 +609,12 @@ def main(args):
         lims.check_version()
         demux_process = Process(lims, id=args.process_lims_id)
         process_stats = get_process_stats(demux_process, lims)
-        client, database, ddoc, view = get_status_db(
-            args.database, args.ddoc, args.view
-        )
+        client = get_status_db()
         reports = fetch_bclconvert_reports(
             client,
-            database,
-            ddoc,
-            view,
+            args.database,
+            args.ddoc,
+            args.view,
             process_stats["Run ID"],
         )
         parser_struct, lane_totals, csv_rows = aggregate_bclconvert_reports(reports)
