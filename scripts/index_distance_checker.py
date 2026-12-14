@@ -39,6 +39,8 @@ ONT_PAT = re.compile(
     r"^(?:NB|BC|RB|BP|RLB|16S)\d{1,2}[A-Z]?$"
 )  # Matches NB01, BC15, RB01, 16S05, etc.
 NGISAMPLE_PAT = re.compile("P[0-9]+_[0-9]+")
+COLOR_BALANCE_MAX_BASE_FRACTION = 0.8
+COLOR_BALANCE_MIN_SAMPLES = 3
 
 
 def verify_indexes(data):
@@ -83,6 +85,90 @@ def verify_indexes(data):
             )
         if len(idx_length) > 1:
             message.append(f"INDEX WARNING: Multiple index lengths noticed in pool {p}")
+    return message
+
+
+def verify_color_balance(data):
+    """Warn on low index diversity using equal weight per indexed sample.
+
+    The 80% cutoff is an initial screening heuristic, not an instrument-specific
+    validated limit. Pooling proportions are not available at this step.
+    """
+    message = []
+    pools = {sample["pool"] for sample in data}
+    for pool in sorted(pools):
+        subset = [
+            sample
+            for sample in data
+            if sample["pool"] == pool
+            and sample.get("idx_name") != "NoIndex"
+            and not ONT_PAT.fullmatch(sample.get("idx_name", ""))
+            and (sample.get("idx1") or sample.get("idx2"))
+        ]
+        sample_count = len({sample.get("sn", "") for sample in subset})
+        if sample_count == 0:
+            continue
+        if sample_count < COLOR_BALANCE_MIN_SAMPLES:
+            message.append(
+                f"COLOR BALANCE WARNING: Pool {pool} has only {sample_count} "
+                "indexed sample(s); review index diversity and whether indexed "
+                "PhiX should be added."
+            )
+
+        for index_name, field in (("i7", "idx1"), ("i5", "idx2")):
+            sequences = [sample.get(field, "").upper() for sample in subset]
+            present_sequences = [sequence for sequence in sequences if sequence]
+            if not present_sequences:
+                continue
+            if len(present_sequences) != len(sequences):
+                message.append(
+                    f"COLOR BALANCE WARNING: Pool {pool} {index_name} balance "
+                    "could not be assessed because some indexed samples have no "
+                    "sequence for that read."
+                )
+                continue
+            sequences = present_sequences
+            if len({len(sequence) for sequence in sequences}) != 1:
+                message.append(
+                    f"COLOR BALANCE WARNING: Pool {pool} {index_name} balance "
+                    "could not be assessed because index lengths differ."
+                )
+                continue
+            if any(set(sequence) - set("ACGTN") for sequence in sequences):
+                continue
+
+            ambiguous_cycles = []
+            imbalanced_cycles = []
+            for cycle in range(len(sequences[0])):
+                bases = [sequence[cycle] for sequence in sequences]
+                known_bases = [base for base in bases if base in "ACGT"]
+                if len(known_bases) != len(bases):
+                    ambiguous_cycles.append(cycle + 1)
+                if not known_bases:
+                    continue
+                counts = {base: known_bases.count(base) for base in "ACGT"}
+                dominant_base = max(counts, key=counts.get)
+                fraction = counts[dominant_base] / len(known_bases)
+                if fraction > COLOR_BALANCE_MAX_BASE_FRACTION:
+                    imbalanced_cycles.append(
+                        f"{cycle + 1} ({dominant_base} {fraction:.0%})"
+                    )
+
+            if ambiguous_cycles:
+                cycles = ", ".join(str(cycle) for cycle in ambiguous_cycles)
+                message.append(
+                    f"COLOR BALANCE WARNING: Pool {pool} {index_name} contains "
+                    f"ambiguous N bases at cycle(s) {cycles}; balance cannot be "
+                    "fully assessed."
+                )
+            if imbalanced_cycles:
+                cycles = ", ".join(imbalanced_cycles)
+                message.append(
+                    f"COLOR BALANCE WARNING: Pool {pool} {index_name} has a "
+                    f"single base above 80% at cycle(s) {cycles}; consider "
+                    "reviewing the index mix and whether indexed PhiX should be "
+                    "added. This estimate assumes equal library contributions."
+                )
     return message
 
 
@@ -435,6 +521,7 @@ def main(lims, pid, auto):
     if process.type.name == "Library Pooling (Finished Libraries) 4.0":
         message += verify_placement(data)
         message += verify_indexes(data)
+        message += verify_color_balance(data)
         message += verify_samplename(data)
     else:
         message = check_index_distance(data)
